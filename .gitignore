@@ -1,0 +1,14 @@
+# data, predictions and results are not distributed
+daily_dataset/
+inputs/
+rev4/data/
+rev4/results/
+*.parquet
+*.npz
+*.zip
+*.tar.gz
+*.pem
+key.txt
+keys.py
+__pycache__/
+.venv/
