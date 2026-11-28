@@ -44,6 +44,7 @@ import argparse
 from copy import deepcopy
 import json
 import math
+import os
 from pathlib import Path
 import time
 
@@ -57,6 +58,10 @@ from r4_stage1 import TargetView, gauss_rank_targets, parse_years, target_bounds
 
 OUT = RESULTS / "bench" / "oof"
 ES_FRACTION, PATIENCE, BATCH_DAYS, WD, MAX_EPOCHS = 0.2, 2, 16, 1e-4, 20
+# Earliest epoch whose weights may be kept (patience is counted from it). 1 = rule of the first v2 dev run.
+# 2 = epoch-1 weights are never kept (decided 2026-11-27 on dev evidence, before the B freeze: in the 2016 fold the
+# cc-trained LSTM/GRU stopped after epoch 1 at lr 1e-4 and stayed untrained). Set with --min-best-epoch.
+MIN_BEST_EPOCH = 1
 LR_GRID = (1e-3, 3e-4, 1e-4)
 LOOKBACK = {"mlp": 1, "gru": 60, "dtml": 10, "master": 8, "master_csz": 8,
             "lstm": 60, "alstm": 60, "tcn": 60, "transformer": 60, "gats": 60, "hist": 60, "stockmixer": 16,
@@ -596,6 +601,14 @@ class FactorVAE(nn.Module):
         return mu + torch.randn_like(sig) * sig
 
 
+# Optional fused CUDA kernel for the Mamba scan (mamba-ssm, Linux GPUs; 2026-11-26 for the AWS share): the same
+# recurrence as the pure-PyTorch scan below, out = (scan + D*u) * SiLU(z), checked against it by
+# rev4/aws/check_mamba_fused.py before use. Off unless R4_MAMBA_FUSED=1.
+SELECTIVE_SCAN = None
+if os.environ.get("R4_MAMBA_FUSED") == "1":
+    from mamba_ssm.ops.selective_scan_interface import selective_scan_fn as SELECTIVE_SCAN  # noqa: E402
+
+
 class _MambaLayer(nn.Module):
     """One Mamba block (Gu & Dao 2023): pre-norm -> in_proj to (u, z) -> causal depthwise conv + SiLU on u ->
     input-dependent (selective) SSM with diagonal A, step dt = softplus(dt_proj(.)), B and C from u -> + D*u ->
@@ -625,6 +638,11 @@ class _MambaLayer(nn.Module):
         dt, B, C = self.x_proj(u).split([self.dt_rank, self.d_state, self.d_state], -1)
         dt = F.softplus(self.dt_proj(dt))                         # (n, T, di)
         A = -torch.exp(self.A_log)                                # (di, N)
+        if SELECTIVE_SCAN is not None and x.is_cuda:              # fused kernel: (n, di, T) layout
+            y = SELECTIVE_SCAN(u.transpose(1, 2).contiguous(), dt.transpose(1, 2).contiguous(), A.contiguous(),
+                               B.transpose(1, 2).contiguous(), C.transpose(1, 2).contiguous(), self.D.float(),
+                               z.transpose(1, 2).contiguous())
+            return x + self.out_proj(y.transpose(1, 2))
         dA = torch.exp(dt[..., None] * A)                         # (n, T, di, N), computed once outside the scan
         dBu = (dt * u)[..., None] * B[:, :, None, :]
         h = u.new_zeros(u.shape[0], u.shape[2], self.d_state)
@@ -752,6 +770,8 @@ def train_one(name, batcher, fit_days, es_days, lo, hi, lr, seed, device, log):
             break
         hist.append({"epoch": epoch, "es_loss": es, "seconds": round(time.time() - t0, 1)})
         log(f"  {name} lr {lr:g} seed {seed} epoch {epoch}: early-stop loss {es:.5f} ({hist[-1]['seconds']} s)")
+        if epoch < MIN_BEST_EPOCH:                # not eligible as the kept weights; patience starts later
+            continue
         if es < best - 1e-7:
             best, state, bad = es, deepcopy(model.state_dict()), 0
         else:
@@ -1107,8 +1127,10 @@ def run_ridge(data, fold, fit_days, es_days, days, lo, hi):
 
 # ------------------------------------------------------------------ driver
 def main():
-    global MAX_EPOCHS, LR_GRID, MATCH_PARAMS, DEV_ONLY
+    global MAX_EPOCHS, LR_GRID, MATCH_PARAMS, DEV_ONLY, MIN_BEST_EPOCH
     ap = argparse.ArgumentParser()
+    ap.add_argument("--min-best-epoch", type=int, default=MIN_BEST_EPOCH,
+                    help="earliest epoch whose weights may be kept (2 = never keep epoch-1 weights, 2026-11-27)")
     ap.add_argument("--match-params", action="store_true",
                     help="LOCK_V2_KO.md 3: size every deep model to about 60k parameters (PARAM_KW)")
     ap.add_argument("--models", default="mlp,gru,dtml,master,master_csz,lgb")
@@ -1122,7 +1144,7 @@ def main():
                     help="extension to 2022-2026, decided 2026-11-21 13:45 after the pre-test evaluation; metrics and "
                          "decision rule unchanged (BENCH_PROTOCOL_KO.md 5-1)")
     args = ap.parse_args()
-    MATCH_PARAMS, DEV_ONLY = args.match_params, not args.allow_test_years
+    MATCH_PARAMS, DEV_ONLY, MIN_BEST_EPOCH = args.match_params, not args.allow_test_years, args.min_best_epoch
     if args.smoke:
         MAX_EPOCHS, LR_GRID = 1, (1e-3,)
     years, seeds = parse_years(args.years), [int(s) for s in args.seeds.split(",")]
@@ -1211,13 +1233,14 @@ def main():
                         best_model = model
                     del model
                 lr = min(trials, key=lambda t: t["es_loss"])["lr"]
-                lr_file.write_text(json.dumps({"lr": lr, "trials": trials}, indent=1))
+                lr_file.write_text(json.dumps({"lr": lr, "trials": trials, "min_best_epoch": MIN_BEST_EPOCH}, indent=1))
                 log(f"  {name} k={k}: learning rate {lr:g} ({trials})")
                 if 0 in todo:
                     r = predict(best_model, batcher, days, SUB_DAYS[base])
                     lens = np.array([len(data.members[d]) for d in days])
                     np.savez_compressed(out / name / f"k{k}_s0.npz", days=days, r=r, lengths=lens,
-                                        info=json.dumps({"k": k, "seed": 0, "lr": lr, "trials": trials}))
+                                        info=json.dumps({"k": k, "seed": 0, "lr": lr, "trials": trials,
+                                                         "min_best_epoch": MIN_BEST_EPOCH}))
                     todo = [s for s in todo if s != 0]
                 del best_model
             for s in todo:
@@ -1227,7 +1250,8 @@ def main():
                 lens = np.array([len(data.members[d]) for d in days])
                 np.savez_compressed(out / name / f"k{k}_s{s}.npz", days=days, r=r, lengths=lens,
                                     info=json.dumps({"k": k, "seed": s, "lr": lr, "es_loss": best, "history": hist,
-                                                     "seconds": round(time.time() - t0, 1)}))
+                                                     "seconds": round(time.time() - t0, 1),
+                                                     "min_best_epoch": MIN_BEST_EPOCH}))
                 log(f"  saved {name} k{k}_s{s} ({round(time.time() - t0, 1)} s)")
                 del model
             del batcher, fold

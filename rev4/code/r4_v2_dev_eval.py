@@ -7,6 +7,7 @@ Development convention (LOCK_V2 4): decide on 2016-2019, check the sign on 2020-
 This is a development check, NOT the confirmatory verdict.
 
   R4_PROCESSED=<processed> python -u -X utf8 rev4/code/r4_v2_dev_eval.py [--oof DIR] [--out DIR] [--allow-missing]
+      [--no-qlib]   # without the Qlib label L3: condition 5, H4a and H4b left for later (decided 2026-11-26)
 """
 import argparse
 from itertools import combinations
@@ -112,10 +113,14 @@ def main():
     ap.add_argument("--years", default="2016-2021")
     ap.add_argument("--allow-missing", action="store_true", help="preview with the cells that exist")
     ap.add_argument("--boot", type=int, default=1000)
+    ap.add_argument("--no-qlib", action="store_true", help="skip the L3 cells (condition 5, H4a, H4b)")
     args = ap.parse_args()
     oof, out = Path(args.oof), Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     a, b = (int(v) for v in args.years.split("-"))
+    labs = (0, 1) if args.no_qlib else (0, 1, 2)
+    conds = {c: v for c, v in CONDS.items() if v[0] in labs}         # no-qlib: condition 5 dropped
+    held = "보류 (Qlib 학습은 나중에)"
     years = [y for y in YEARS if a <= y <= b]
 
     data, _ = load_data4()
@@ -129,11 +134,11 @@ def main():
     def have(cell):
         return all((oof / cell / f"k{k}_s{s}.npz").exists() for k in years for s in (0, 1, 2))
 
-    missing = [c for m in MODELS for c in CELLS[m] if not have(c)]
-    models = [m for m in MODELS if all(have(c) for c in CELLS[m])]
+    missing = [CELLS[m][L] for m in MODELS for L in labs if not have(CELLS[m][L])]
+    models = [m for m in MODELS if all(have(CELLS[m][L]) for L in labs)]
     if missing and not args.allow_missing:
         raise SystemExit(f"missing cells (use --allow-missing for a preview): {missing}")
-    Z = {(m, L): load(oof, CELLS[m][L], data, years) for m in models for L in range(3)}
+    Z = {(m, L): load(oof, CELLS[m][L], data, years) for m in models for L in labs}
     raw = {s: data.stock[:, :, list(data.features).index(s)].astype(np.float64)
            for s in set(SIGNALS) if s in data.features}
     bench_eval.SIGNALS[:] = [s for s in SIGNALS if s in raw]
@@ -146,7 +151,7 @@ def main():
     names = models + ["comp"]
     common = tuple(Z.values()) + (comp,) + tuple(R.values())
     ic, ls = {}, {}
-    for c, (L, w) in CONDS.items():
+    for c, (L, w) in conds.items():
         Zs = {m: Z[(m, L)] for m in models} | {"comp": comp}
         ic[c], ls[c], used, uni = daily(Zs, R[w], days, data, require=common)
     ic_co, _, _, _ = daily({m: Z[(m, 0)] for m in models} | {"comp": comp}, R["co"], days, data, require=common)
@@ -159,7 +164,7 @@ def main():
             "composite_weights_2016": w_cc.get(2016)}
 
     rows = []
-    for c in list(CONDS) + ["co_L1"]:
+    for c in list(conds) + ["co_L1"]:
         src = ic_co if c == "co_L1" else ic[c]
         for m in names:
             rows.append({"condition": c, "model": m} | {p: float(np.nanmean(src[m][s])) for p, s in per.items()})
@@ -189,7 +194,7 @@ def main():
         return df, tier
 
     h1, h1_tier = alignment("3", "2", "H1")
-    h4a, h4a_tier = alignment("5", "4", "H4a")
+    h4a, h4a_tier = (pd.DataFrame(), held) if "5" not in conds else alignment("5", "4", "H4a")
 
     # ---------------------------------------------------------------- H2, reversals, H3, H4b
     pairs = [(A, B) for A, B in PAIRS if A in names and B in names]
@@ -202,7 +207,7 @@ def main():
             one_sided(d[s], True) if (A, B) == ("lgb", "comp") else two_sided(d[s])
         r["delta_2020_2021"] = float(np.nanmean(d[per["2020_2021"]]))
         r["delta_2016_2021"] = float(np.nanmean(d))
-        for c in ("1", "2", "3", "4", "5"):
+        for c in [c for c in ("1", "2", "3", "4", "5") if c in conds]:
             r[f"D{c}"] = float(np.nanmean(gap_series(c, A, B)[s]))
         recs.append(r)
     h2 = pd.DataFrame(recs)
@@ -220,7 +225,7 @@ def main():
         ha, hb = holm(pa), holm(pb)
         return np.where(ha < ALPHA, 1, np.where(hb < ALPHA, -1, 0))
 
-    sgn = {c: ahead(c) for c in ("1", "2", "3", "4", "5")}
+    sgn = {c: ahead(c) for c in ("1", "2", "3", "4", "5") if c in conds}
     rev = pd.DataFrame({"A": [p[0] for p in pairs], "B": [p[1] for p in pairs]}
                        | {f"ahead_{c}": sgn[c] for c in sgn})
     rev["reversal_1_2"] = rev.ahead_1 * rev.ahead_2 == -1
@@ -237,13 +242,13 @@ def main():
     else:
         h3_tier = "미지지"
 
-    d4b = gap_series("5", "lgb", "comp") - gap_series("4", "lgb", "comp") if "lgb" in names else None
+    d4b = gap_series("5", "lgb", "comp") - gap_series("4", "lgb", "comp") if "lgb" in names and "5" in conds else None
     if d4b is not None:
         m4b, t4b, p4b = one_sided(d4b[per["2016_2019"]], True)
         h4b_tier = "지지" if m4b > 0 and p4b < ALPHA else ("부분 지지" if m4b > 0 else "미지지")
     else:
         m4b = t4b = p4b = np.nan
-        h4b_tier = "모델 부족"
+        h4b_tier = held if "5" not in conds else "모델 부족"
 
     # ---------------------------------------------------------------- Kendall tau with day-block bootstrap
     rng = np.random.default_rng(20261126)
@@ -304,7 +309,7 @@ def main():
     for fname, fmask in filters.items():
         req = common + (fmask,)
         icf = {}
-        for c in ("2", "3", "4", "5"):
+        for c in [c for c in ("2", "3", "4", "5") if c in conds]:
             L, w = CONDS[c]
             icf[c], _, _, _ = daily({m: Z[(m, L)] for m in models} | {"comp": comp}, R[w], days, data, require=req)
         s = per["2016_2019"]

@@ -9,6 +9,8 @@ never runs past its budget; unfinished jobs are finished later on another machin
   python -u rev4/code/run_v2.py --preset laptop
   python -u rev4/code/run_v2.py --preset aws --deadline-min 100 --workers-per-gpu 2
   python -u rev4/code/run_v2.py --preset all            # everything that is still missing (any machine)
+  python -u rev4/code/run_v2.py --preset laptop --labels cc,oc   # without the Qlib labels (2026-11-26: Qlib later)
+  python -u rev4/code/run_v2.py --preset all --cells gru,gru__oc --order given   # explicit GPU cells, no CPU jobs
 """
 import argparse
 import json
@@ -24,20 +26,20 @@ REV4 = HERE.parent
 OOF = REV4 / "results" / "bench" / "oof_v2"
 YEARS = (2016, 2017, 2018, 2019, 2020, 2021)
 TRAIN_DAYS = {2016: 247, 2017: 493, 2018: 736, 2019: 979, 2020: 1225, 2021: 1474}
-LABELS = ("", "__oc", "__q")
+LABELS = {"cc": "", "oc": "__oc", "q": "__q"}
 # laptop RTX 3050 seconds per epoch on the 2021 fold (smoke test 2026-11-26); used only to order and budget jobs
 EPOCH_2021 = {"mlp": 2, "gru": 21, "lstm": 19, "tcn": 50, "transformer": 38, "mamba": 216, "master": 37,
               "master_csz": 37}
-EPOCHS_PER_FIT, FITS_PER_FOLD = 6, 5          # ~6 epochs (patience 2), 3 learning rates + 2 more seeds
+EPOCHS_PER_FIT, FITS_PER_FOLD = 15, 5         # measured on TCN 2016-2018 (2026-11-26; first guess was 6)
 
 LAPTOP_NN = ["mlp", "gru", "lstm", "tcn", "transformer", "master"]
 AWS_NN = ["mamba"]                             # memory-bound: needs the 24GB A10G GPUs (2026-11-26 timing)
 CPU_CELLS = ["lgb", "lgb_oc", "lgb_q", "lgbmix_000_real", "lgbmix_100_real", "lgb_colog"]
-EXTRA_NN = ["master_csz__q5"]                  # MASTER's own label, report only
+EXTRA_NN = ["master_csz__q5"]                  # MASTER's own label, report only (Qlib family: runs with q)
 
 
-def nn_cells(models):
-    return [m + lab for m in models for lab in LABELS]
+def nn_cells(models, labels):
+    return [m + LABELS[lab] for m in models for lab in labels]
 
 
 def est_seconds(cell, year):
@@ -65,18 +67,32 @@ def main():
     ap.add_argument("--pack", default="", help="tar.gz to write at the end (results + logs)")
     ap.add_argument("--granularity", choices=("auto", "cell", "year"), default="auto",
                     help="cell = one process per cell (data loaded once; one-GPU machines), year = one per fold")
+    ap.add_argument("--labels", default="cc,oc,q", help="labels to train; without q the Qlib cells are left out")
+    ap.add_argument("--cells", default="", help="explicit GPU cells (replaces the preset's cells; no CPU jobs)")
+    ap.add_argument("--order", choices=("longest", "given"), default="longest",
+                    help="job order: longest first, or the order of --cells (years longest first within a cell)")
+    ap.add_argument("--min-best-epoch", type=int, default=0,
+                    help="passed to bench_stage1.py (2 = never keep epoch-1 weights, 2026-11-27); 0 = trainer default")
+    ap.add_argument("--no-skip", action="store_true",
+                    help="with --deadline-min: launch jobs even if the estimate says they will not finish "
+                         "(finished seeds are saved, so a killed job still leaves its completed seeds)")
     args = ap.parse_args()
+    labels = [lab for lab in args.labels.split(",") if lab]
+    extra = EXTRA_NN if "q" in labels else []
+    cpu_all = [c for c in CPU_CELLS if c != "lgb_q" or "q" in labels]
     oof = Path(args.oof)
     oof.mkdir(parents=True, exist_ok=True)
     logdir = oof / "_runner_logs"
     logdir.mkdir(exist_ok=True)
 
     if args.preset == "laptop":
-        gpu_cells, cpu_cells = nn_cells(LAPTOP_NN) + EXTRA_NN, CPU_CELLS
+        gpu_cells, cpu_cells = nn_cells(LAPTOP_NN, labels) + extra, cpu_all
     elif args.preset == "aws":
-        gpu_cells, cpu_cells = nn_cells(AWS_NN), []
+        gpu_cells, cpu_cells = nn_cells(AWS_NN, labels), []
     else:
-        gpu_cells, cpu_cells = nn_cells(LAPTOP_NN + AWS_NN) + EXTRA_NN, CPU_CELLS
+        gpu_cells, cpu_cells = nn_cells(LAPTOP_NN + AWS_NN, labels) + extra, cpu_all
+    if args.cells:
+        gpu_cells, cpu_cells = [c for c in args.cells.split(",") if c], []
     gran = args.granularity if args.granularity != "auto" else ("year" if args.preset == "aws" else "cell")
 
     def jobs(cells):
@@ -84,6 +100,8 @@ def main():
             js = [(c, y) for c in cells for y in YEARS if not done(oof, c, y)]
         else:
             js = [(c, "2016-2021") for c in cells if not all(done(oof, c, y) for y in YEARS)]
+        if args.order == "given":
+            return sorted(js, key=lambda j: (cells.index(j[0]), -est_seconds(*j)))
         return sorted(js, key=lambda j: -est_seconds(*j))
 
     gpu_jobs, cpu_jobs = jobs(gpu_cells), jobs(cpu_cells)
@@ -115,6 +133,8 @@ def main():
         env["CUDA_VISIBLE_DEVICES"] = dev if kind == "gpu" else ""
         cmd = [sys.executable, "-u", "-X", "utf8", str(HERE / "bench_stage1.py"), "--match-params", "--models", cell,
                "--years", str(year), "--seeds", "0,1,2", "--out", str(oof)]
+        if args.min_best_epoch:
+            cmd += ["--min-best-epoch", str(args.min_best_epoch)]
         if kind == "cpu":
             cmd += ["--device", "cpu"]
         h = open(logdir / f"{cell}_k{year}.log", "a", encoding="utf-8")
@@ -155,7 +175,7 @@ def main():
             while queue:
                 job = queue.pop(0)
                 need = est_seconds(*job) / (args.speedup if kind == "gpu" else 1.0)
-                if deadline and now + need * 1.2 > deadline:          # would not finish: leave it for later
+                if deadline and not args.no_skip and now + need * 1.2 > deadline:   # would not finish: later
                     status["skipped_for_deadline"].append(list(job))
                     continue
                 launch(i, kind, dev, job)

@@ -39,6 +39,9 @@
 | `rev4/code/r4_common.py`, `r4_stage1.py` | 데이터 적재, 폴드, 정규화 |
 | `rev4/code/bench_stage1.py` | 모델 학습 (세 정답, 파라미터 수 맞춤, 확장 창, 시드 3개) |
 | `rev4/code/run_v2.py` | 칸·폴드 단위 병렬 실행기 (이어 돌리기, 마감 시각) |
+| `rev4/code/rerun_epoch1.py`, `run_rule2_chain.sh` | 학습 규칙 변경(2026-11-27, B 동결 전: 1에폭째 가중치를 남기지 않음, `--min-best-epoch 2`) 뒤 해당 칸·폴드를 찾아 다시 학습 |
+| `rev4/code/r4_v2_yearly_stability.py`, `r4_v2_excl2016.py`, `r4_v2_reversal_margin.py` | 개발 구간 보고용: 연도별 일관성, 2016년 폴드 제외, 순위 뒤집힘의 여유 |
+| `rev4/code/r4_v2_h2_cause.py`, `r4_v2_seed_count.py` | 개발 구간 보고용: H2 쌍 변화의 원인 분해, 학습 시드 수(1·2·3개)에 따른 H2 |
 | `rev4/code/r4_v2_dev_eval.py` | 개발 구간 채점: 조건 ①~⑤, H1~H5, 순위 역전, Kendall τ, 견고성, 거래비용 |
 | `rev4/aws/` | 클라우드 GPU 실행 스크립트 |
 
